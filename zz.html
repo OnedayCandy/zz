@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>飞吻爱心 · 噘嘴触发</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: #1a0a14;
+            font-family: "SF Pro Text", -apple-system, "Segoe UI", sans-serif;
+            overflow: hidden;
+        }
+        #wrap {
+            position: fixed;
+            inset: 0;
+        }
+        #video {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1);
+            z-index: 1;
+        }
+        #canvas {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            z-index: 2;
+        }
+        #hint {
+            position: absolute;
+            top: 24px;
+            left: 50%;
+            transform: translateX(-50%);
+            padding: 12px 24px;
+            background: rgba(0,0,0,0.6);
+            color: rgba(255,255,255,0.9);
+            border-radius: 999px;
+            font-size: 15px;
+            z-index: 10;
+            border: 1px solid rgba(255,255,255,0.1);
+            transition: opacity 0.3s;
+        }
+        #hint.ready { background: rgba(190, 24, 93, 0.4); border-color: rgba(251, 113, 133, 0.5); }
+        #hint.hidden { opacity: 0; pointer-events: none; }
+        #status {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            font-size: 13px;
+            color: rgba(255,255,255,0.5);
+            z-index: 10;
+        }
+    </style>
+</head>
+<body>
+    <div id="wrap">
+        <video id="video" autoplay playsinline muted></video>
+        <canvas id="canvas"></canvas>
+        <div id="hint">正在加载摄像头与面部识别…</div>
+        <div id="status"></div>
+    </div>
+
+    <script type="module">
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const hintEl = document.getElementById('hint');
+        const statusEl = document.getElementById('status');
+
+        let faceLandmarker = null;
+        let lastKissTime = 0;
+        const KISS_COOLDOWN_MS = 500;
+        const PUCKER_THRESHOLD = 0.4;
+
+        const hearts = [];
+        const HEARTS = ['❤', '💕', '💗', '❤️', '💖'];
+
+        function resize() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        async function initCamera() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: { facingMode: 'user', width: 640, height: 480 }
+                });
+                video.srcObject = stream;
+                await new Promise((res, rej) => {
+                    video.onloadedmetadata = () => video.play().then(res).catch(rej);
+                });
+                return true;
+            } catch (e) {
+                hintEl.textContent = '无法访问摄像头，请允许后刷新';
+                return false;
+            }
+        }
+
+        async function initFace() {
+            const { FaceLandmarker, FilesetResolver } = await import(
+                'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.mjs'
+            );
+            const vision = await FilesetResolver.forVisionTasks(
+                'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm'
+            );
+            faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+                baseOptions: {
+                    modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'
+                },
+                outputFaceBlendshapes: true,
+                runningMode: 'VIDEO',
+                numFaces: 1
+            });
+        }
+
+        function getBlendshape(blendshapes, name) {
+            if (!blendshapes) return 0;
+            const b = blendshapes.find(bb => bb.categoryName === name);
+            return b ? b.score : 0;
+        }
+
+        function getMouthPos(landmarks, w, h, mirror) {
+            if (!landmarks || landmarks.length < 300) return null;
+            const idx = [61, 291, 13, 14];
+            let sx = 0, sy = 0, n = 0;
+            idx.forEach(i => {
+                if (landmarks[i]) { sx += landmarks[i].x; sy += landmarks[i].y; n++; }
+            });
+            if (n === 0) return null;
+            const mx = sx / n;
+            const my = sy / n;
+            const px = mirror ? (1 - mx) * w : mx * w;
+            const py = my * h;
+            return { x: px + 36, y: py };
+        }
+
+        function detect() {
+            if (!faceLandmarker || video.readyState < 2) return null;
+            try {
+                const t = performance.now() / 1000;
+                const result = faceLandmarker.detectForVideo(video, t);
+                if (!result.landmarks || !result.landmarks[0]) return null;
+                const landmarks = result.landmarks[0];
+                const blendshapes = result.faceBlendshapes && result.faceBlendshapes[0];
+                return { landmarks, blendshapes };
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function spawnHearts(mouthPos, w, h) {
+            const n = 4 + Math.floor(Math.random() * 4);
+            for (let i = 0; i < n; i++) {
+                const angle = Math.PI * 0.5 + (Math.random() - 0.5) * Math.PI * 0.7;
+                const speed = 0.28 + Math.random() * 0.2;
+                const side = Math.random() > 0.5 ? 1 : -1;
+                hearts.push({
+                    x: mouthPos.x + (Math.random() - 0.5) * 48,
+                    y: mouthPos.y + (Math.random() - 0.5) * 16,
+                    vx: Math.cos(angle) * speed * w * side,
+                    vy: -Math.abs(Math.sin(angle)) * speed * h - 8,
+                    life: 1,
+                    size: 18 + Math.random() * 20,
+                    glyph: HEARTS[Math.floor(Math.random() * HEARTS.length)]
+                });
+            }
+        }
+
+        let time = 0;
+        function loop() {
+            time += 0.016;
+            const w = canvas.width;
+            const h = canvas.height;
+            const mirror = true;
+
+            const face = detect();
+            if (face) {
+                hintEl.textContent = '噘嘴试试，飞吻会冒出爱心 💋';
+                hintEl.classList.add('ready');
+                statusEl.textContent = '';
+
+                const pucker = getBlendshape(face.blendshapes, 'mouthPucker');
+                const mouthPos = getMouthPos(face.landmarks, w, h, mirror);
+                const cooldown = KISS_COOLDOWN_MS / 1000;
+
+                if (pucker >= PUCKER_THRESHOLD && mouthPos && (time - lastKissTime) >= cooldown) {
+                    lastKissTime = time;
+                    spawnHearts(mouthPos, w, h);
+                }
+            } else {
+                hintEl.textContent = '请正对摄像头，等待检测到面部';
+                hintEl.classList.remove('ready');
+                statusEl.textContent = '未检测到面部';
+            }
+
+            ctx.clearRect(0, 0, w, h);
+
+            const dt = 0.016;
+            for (let i = hearts.length - 1; i >= 0; i--) {
+                const hh = hearts[i];
+                hh.x += hh.vx * dt;
+                hh.y += hh.vy * dt;
+                hh.vy += 320 * dt;
+                hh.life -= 0.018;
+                if (hh.life <= 0) {
+                    hearts.splice(i, 1);
+                    continue;
+                }
+                const size = hh.size * hh.life;
+                ctx.save();
+                ctx.globalAlpha = hh.life;
+                ctx.font = `${size}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif`;
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(hh.glyph, hh.x, hh.y);
+                ctx.restore();
+            }
+
+            requestAnimationFrame(loop);
+        }
+
+        (async function main() {
+            hintEl.textContent = '正在启动摄像头…';
+            const camOk = await initCamera();
+            if (!camOk) return;
+
+            hintEl.textContent = '正在加载面部识别模型…';
+            try {
+                await initFace();
+            } catch (err) {
+                hintEl.textContent = '模型加载失败，请刷新重试';
+                return;
+            }
+
+            loop();
+        })();
+    </script>
+</body>
+</html>
